@@ -16,7 +16,7 @@ on:
       enable_asio:
         description: '启用原生 ASIO 音频驱动支持（使用 portaudio-asio）'
         required: false
-        default: false
+        default: true
         type: boolean
       publish_release:
         description: '编译完成后自动创建 GitHub Release 并上传压缩包'
