@@ -107,6 +107,8 @@ jobs:
           git log -1 --oneline
 
       - name: Configure with Waf
+        env:
+          CXXFLAGS: "-std=gnu++17"
         run: |
           set -euo pipefail
           cd ardour-src
@@ -119,6 +121,7 @@ jobs:
             --dist-target=mingw \
             --check-c-compiler=gcc \
             --check-cxx-compiler=g++ \
+            --keepflags \
             --optimize \
             --no-dr-mingw \
             --noconfirm \
