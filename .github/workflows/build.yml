@@ -65,7 +65,6 @@ jobs:
             sord:p
             sratom:p
             lilv:p
-            suil:p
             libwebsockets:p
             libusb:p
             portaudio:p
