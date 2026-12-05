@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Ardour 上游 Git Tag 或分支（例如 8.12、9.0 或 master）'
+        description: 'Ardour 上游 Git Tag 或分支（例如 9.11、9.10 或 master）'
         required: true
-        default: '8.12'
+        default: '9.11'
         type: string
       publish_release:
         description: '编译完成后自动创建 GitHub Release 并上传压缩包'
@@ -75,8 +75,6 @@ jobs:
       - name: Verify Build Environment
         run: |
           set -euo pipefail
-          # 必须确保调用的是 UCRT64 的原生 Windows Python (sys.platform == 'win32')，
-          # 否则 waf 会误判为 posix/msys 环境导致 Windows 编译失败
           which python3
           python3 -c "import sys; print('Python platform:', sys.platform); assert sys.platform == 'win32'"
           gcc --version | head -n 1
@@ -84,7 +82,6 @@ jobs:
       - name: Clone Ardour Source (${{ inputs.tag }})
         run: |
           set -euo pipefail
-          # 使用 treeless clone：既快又保留完整提交图，保证 waf 生成 revision.cc 时 git describe 正常
           git clone --filter=blob:none --branch "${{ inputs.tag }}" https://github.com/Ardour/ardour.git ardour-src
           cd ardour-src
           git log -1 --oneline
@@ -98,11 +95,13 @@ jobs:
             EXTRA_FLAGS="--no-phone-home"
           fi
 
-          # 安装前缀使用原生 Windows 路径格式，避免 waf 路径拼接异常
           python3 waf configure \
             --dist-target=mingw \
+            --check-c-compiler=gcc \
+            --check-cxx-compiler=g++ \
             --optimize \
-            --windows-vst \
+            --no-dr-mingw \
+            --noconfirm \
             --with-backends=portaudio,dummy \
             --prefix=C:/ardour-dist \
             ${EXTRA_FLAGS}
@@ -126,7 +125,6 @@ jobs:
           BIN_DIR="${DIST}/bin"
 
           echo ">>> 1. 递归扫描所有 exe/dll 并收集 UCRT64 运行时依赖..."
-          # 不仅扫描 bin/，还扫描 lib/ 下的内部动态库和自带插件
           find "${DIST}" -type f \( -iname "*.exe" -o -iname "*.dll" \) -print0 \
             | xargs -0 -r ntldd -R 2>/dev/null \
             | grep -i "ucrt64" \
@@ -140,12 +138,11 @@ jobs:
                 fi
               done
 
-          echo ">>> 2. 打包 gdk-pixbuf 图像加载器（防止界面图标/SVG 显示异常）..."
+          echo ">>> 2. 打包 gdk-pixbuf 图像加载器..."
           PIXBUF_VER=$(ls /ucrt64/lib/gdk-pixbuf-2.0 | head -n 1)
           mkdir -p "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}"
           cp -r "/ucrt64/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders" "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/"
           cp -u "/ucrt64/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders.cache" "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/" || true
-          # 修正 loaders.cache 中的绝对路径为相对路径
           sed -i 's|.*/loaders/|lib/gdk-pixbuf-2.0/'"${PIXBUF_VER}"'/loaders/|g' "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders.cache" || true
 
           echo ">>> 3. 生成便携版启动脚本..."
