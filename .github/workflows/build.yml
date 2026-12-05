@@ -1,0 +1,199 @@
+name: Build Ardour Portable (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Ardour 上游 Git Tag 或分支（例如 8.12、9.0 或 master）'
+        required: true
+        default: '8.12'
+        type: string
+      publish_release:
+        description: '编译完成后自动创建 GitHub Release 并上传压缩包'
+        required: false
+        default: true
+        type: boolean
+      no_phone_home:
+        description: '禁用启动时的联网更新检查 (--no-phone-home)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Ardour ${{ inputs.tag }} (UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 180
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Setup MSYS2 (UCRT64) & Dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            toolchain:p
+            python:p
+            pkgconf:p
+            ntldd:p
+            boost:p
+            glib2:p
+            glibmm:p
+            cairomm:p
+            pangomm:p
+            gdk-pixbuf2:p
+            libxml2:p
+            fftw:p
+            curl:p
+            libarchive:p
+            liblo:p
+            taglib:p
+            vamp-plugin-sdk:p
+            rubberband:p
+            aubio:p
+            libsndfile:p
+            libsamplerate:p
+            lv2:p
+            serd:p
+            sord:p
+            sratom:p
+            lilv:p
+            suil:p
+            libwebsockets:p
+            libusb:p
+            portaudio:p
+            fluidsynth:p
+            readline:p
+          install: git unzip
+
+      - name: Verify Build Environment
+        run: |
+          set -euo pipefail
+          # 必须确保调用的是 UCRT64 的原生 Windows Python (sys.platform == 'win32')，
+          # 否则 waf 会误判为 posix/msys 环境导致 Windows 编译失败
+          which python3
+          python3 -c "import sys; print('Python platform:', sys.platform); assert sys.platform == 'win32'"
+          gcc --version | head -n 1
+
+      - name: Clone Ardour Source (${{ inputs.tag }})
+        run: |
+          set -euo pipefail
+          # 使用 treeless clone：既快又保留完整提交图，保证 waf 生成 revision.cc 时 git describe 正常
+          git clone --filter=blob:none --branch "${{ inputs.tag }}" https://github.com/Ardour/ardour.git ardour-src
+          cd ardour-src
+          git log -1 --oneline
+
+      - name: Configure with Waf
+        run: |
+          set -euo pipefail
+          cd ardour-src
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.no_phone_home }}" = "true" ]; then
+            EXTRA_FLAGS="--no-phone-home"
+          fi
+
+          # 安装前缀使用原生 Windows 路径格式，避免 waf 路径拼接异常
+          python3 waf configure \
+            --dist-target=mingw \
+            --optimize \
+            --windows-vst \
+            --with-backends=portaudio,dummy \
+            --prefix=C:/ardour-dist \
+            ${EXTRA_FLAGS}
+
+      - name: Compile Ardour
+        run: |
+          set -euo pipefail
+          cd ardour-src
+          python3 waf build -j"$(nproc)"
+
+      - name: Install to Staging Directory
+        run: |
+          set -euo pipefail
+          cd ardour-src
+          python3 waf install
+
+      - name: Bundle Runtime DLLs & GTK/GDK Assets
+        run: |
+          set -euo pipefail
+          DIST="/c/ardour-dist"
+          BIN_DIR="${DIST}/bin"
+
+          echo ">>> 1. 递归扫描所有 exe/dll 并收集 UCRT64 运行时依赖..."
+          # 不仅扫描 bin/，还扫描 lib/ 下的内部动态库和自带插件
+          find "${DIST}" -type f \( -iname "*.exe" -o -iname "*.dll" \) -print0 \
+            | xargs -0 -r ntldd -R 2>/dev/null \
+            | grep -i "ucrt64" \
+            | awk '{for(i=1;i<=NF;i++) if($i ~ /ucrt64/i) print $i}' \
+            | sed 's/\\/\//g' \
+            | sort -u \
+            | while read -r dll_path; do
+                unix_path=$(cygpath -u "$dll_path" 2>/dev/null || echo "$dll_path")
+                if [ -f "$unix_path" ]; then
+                  cp -u "$unix_path" "${BIN_DIR}/"
+                fi
+              done
+
+          echo ">>> 2. 打包 gdk-pixbuf 图像加载器（防止界面图标/SVG 显示异常）..."
+          PIXBUF_VER=$(ls /ucrt64/lib/gdk-pixbuf-2.0 | head -n 1)
+          mkdir -p "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}"
+          cp -r "/ucrt64/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders" "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/"
+          cp -u "/ucrt64/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders.cache" "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/" || true
+          # 修正 loaders.cache 中的绝对路径为相对路径
+          sed -i 's|.*/loaders/|lib/gdk-pixbuf-2.0/'"${PIXBUF_VER}"'/loaders/|g' "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders.cache" || true
+
+          echo ">>> 3. 生成便携版启动脚本..."
+          ARDOUR_EXE=$(basename "$(find "${BIN_DIR}" -maxdepth 1 -iname "ardour*.exe" | head -n 1)")
+          cat <<EOF > "${DIST}/Launch_Ardour.bat"
+          @echo off
+          setlocal
+          set "ROOT=%~dp0"
+          set "PATH=%ROOT%bin;%PATH%"
+          set "GDK_PIXBUF_MODULE_FILE=%ROOT%lib\gdk-pixbuf-2.0\\${PIXBUF_VER}\loaders.cache"
+          start "" "%ROOT%bin\\${ARDOUR_EXE}" %*
+          EOF
+
+          echo ">>> 4. 检查核心产物..."
+          ls -lh "${BIN_DIR}/${ARDOUR_EXE}"
+          echo "已打包 DLL 数量: $(ls "${BIN_DIR}"/*.dll | wc -l)"
+
+      - name: Compress Portable Archive
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}" -replace '[^a-zA-Z0-9._-]', '_'
+          $zipName = "Ardour-${tag}-win64-portable.zip"
+          7z a -tzip -mx=7 "${{ github.workspace }}\${zipName}" "C:\ardour-dist\*"
+          $hash = (Get-FileHash "${{ github.workspace }}\${zipName}" -Algorithm SHA256).Hash
+          "${hash}  ${zipName}" | Out-File -Encoding ascii "${{ github.workspace }}\${zipName}.sha256"
+          echo "ZIP_NAME=${zipName}" >> $env:GITHUB_ENV
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ardour-${{ inputs.tag }}-win64-portable
+          path: |
+            ${{ github.workspace }}/${{ env.ZIP_NAME }}
+            ${{ github.workspace }}/${{ env.ZIP_NAME }}.sha256
+          retention-days: 14
+
+      - name: Create GitHub Release (Optional)
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.tag }}
+          name: Ardour ${{ inputs.tag }} (Windows Portable)
+          body: |
+            自动从上游 [Ardour/ardour](https://github.com/Ardour/ardour/tree/${{ inputs.tag }}) 编译的 Windows 64 位绿色便携版。
+            - **音频后端**：WASAPI / DirectSound (PortAudio) + Dummy
+            - **插件支持**：VST2 / VST3 / LV2
+            - **使用方法**：解压到任意盘符，直接双击根目录的 `Launch_Ardour.bat` 启动（不写注册表、不强制占 C 盘）。
+          files: |
+            ${{ github.workspace }}/${{ env.ZIP_NAME }}
+            ${{ github.workspace }}/${{ env.ZIP_NAME }}.sha256
