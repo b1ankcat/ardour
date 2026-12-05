@@ -8,6 +8,16 @@ on:
         required: true
         default: '9.11'
         type: string
+      build_i18n:
+        description: '编译多语言包（开启后可在软件设置中切换中文界面）'
+        required: false
+        default: true
+        type: boolean
+      enable_asio:
+        description: '启用原生 ASIO 音频驱动支持（使用 portaudio-asio）'
+        required: false
+        default: false
+        type: boolean
       publish_release:
         description: '编译完成后自动创建 GitHub Release 并上传压缩包'
         required: false
@@ -43,6 +53,7 @@ jobs:
             python:p
             pkgconf:p
             ntldd:p
+            gettext-tools:p
             boost:p
             glib2:p
             glibmm:p
@@ -67,7 +78,7 @@ jobs:
             lilv:p
             libwebsockets:p
             libusb:p
-            portaudio:p
+            ${{ inputs.enable_asio && 'portaudio-asio:p' || 'portaudio:p' }}
             fluidsynth:p
             readline:p
           install: git unzip
@@ -78,6 +89,15 @@ jobs:
           which python3
           python3 -c "import sys; print('Python platform:', sys.platform); assert sys.platform == 'win32'"
           gcc --version | head -n 1
+
+          if [ "${{ inputs.build_i18n }}" = "true" ]; then
+            msgfmt --version | head -n 1
+          fi
+
+          if [ "${{ inputs.enable_asio }}" = "true" ]; then
+            test -f /ucrt64/include/pa_asio.h
+            echo "ASIO header verified: /ucrt64/include/pa_asio.h"
+          fi
 
       - name: Clone Ardour Source (${{ inputs.tag }})
         run: |
@@ -111,6 +131,13 @@ jobs:
           set -euo pipefail
           cd ardour-src
           python3 waf build -j"$(nproc)"
+
+      - name: Build Translations (i18n_mo)
+        if: ${{ inputs.build_i18n }}
+        run: |
+          set -euo pipefail
+          cd ardour-src
+          python3 waf i18n_mo
 
       - name: Install to Staging Directory
         run: |
@@ -159,12 +186,16 @@ jobs:
           echo ">>> 4. 检查核心产物..."
           ls -lh "${BIN_DIR}/${ARDOUR_EXE}"
           echo "已打包 DLL 数量: $(ls "${BIN_DIR}"/*.dll | wc -l)"
+          if [ "${{ inputs.build_i18n }}" = "true" ]; then
+            echo "已安装语言包 (.mo) 数量: $(find "${DIST}/share" -iname "*.mo" | wc -l)"
+          fi
 
       - name: Compress Portable Archive
         shell: pwsh
         run: |
           $tag = "${{ inputs.tag }}" -replace '[^a-zA-Z0-9._-]', '_'
-          $zipName = "Ardour-${tag}-win64-portable.zip"
+          $asioSuffix = if ("${{ inputs.enable_asio }}" -eq "true") { "-asio" } else { "" }
+          $zipName = "Ardour-${tag}${asioSuffix}-win64-portable.zip"
           7z a -tzip -mx=7 "${{ github.workspace }}\${zipName}" "C:\ardour-dist\*"
           $hash = (Get-FileHash "${{ github.workspace }}\${zipName}" -Algorithm SHA256).Hash
           "${hash}  ${zipName}" | Out-File -Encoding ascii "${{ github.workspace }}\${zipName}.sha256"
@@ -187,7 +218,8 @@ jobs:
           name: Ardour ${{ inputs.tag }} (Windows Portable)
           body: |
             自动从上游 [Ardour/ardour](https://github.com/Ardour/ardour/tree/${{ inputs.tag }}) 编译的 Windows 64 位绿色便携版。
-            - **音频后端**：WASAPI / DirectSound (PortAudio) + Dummy
+            - **音频后端**：WASAPI / DirectSound (PortAudio)${{ inputs.enable_asio && ' + 原生 ASIO' || '' }} + Dummy
+            - **多语言包**：${{ inputs.build_i18n && '已包含（可在 Preferences -> Appearance -> Translation 启用中文）' || '未包含（仅英文）' }}
             - **插件支持**：VST2 / VST3 / LV2
             - **使用方法**：解压到任意盘符，直接双击根目录的 `Launch_Ardour.bat` 启动（不写注册表、不强制占 C 盘）。
           files: |
