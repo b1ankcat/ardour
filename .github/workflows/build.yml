@@ -155,41 +155,70 @@ jobs:
           DIST="/c/ardour-dist"
           BIN_DIR="${DIST}/bin"
 
-          echo ">>> 1. 递归扫描所有 exe/dll 并收集 UCRT64 运行时依赖..."
-          find "${DIST}" -type f \( -iname "*.exe" -o -iname "*.dll" \) -print0 \
-            | xargs -0 -r ntldd -R 2>/dev/null \
-            | grep -i "ucrt64" \
-            | awk '{for(i=1;i<=NF;i++) if($i ~ /ucrt64/i) print $i}' \
-            | sed 's/\\/\//g' \
-            | sort -u \
-            | while read -r dll_path; do
-                unix_path=$(cygpath -u "$dll_path" 2>/dev/null || echo "$dll_path")
-                if [ -f "$unix_path" ]; then
-                  cp -u "$unix_path" "${BIN_DIR}/"
-                fi
-              done
+          echo ">>> 1. 定位真正的 Ardour GUI 主程序..."
+          # 按体积降序查找整个安装目录，排除 CLI 工具，精准锁定 GUI 主程序（如 lib/ardour9/ardour-9.11.0.exe）
+          ARDOUR_EXE_PATH=$(find "${DIST}" -type f -iname "ardour*.exe" \
+            ! -iname "*export*" ! -iname "*lua*" ! -iname "*new_*" ! -iname "*copy*" ! -iname "*scan*" ! -iname "*sanity*" \
+            -printf '%s %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
+          test -n "${ARDOUR_EXE_PATH}" || { echo "未找到 Ardour GUI 主程序！"; exit 1; }
+          APP_DIR=$(dirname "${ARDOUR_EXE_PATH}")
+          echo "已定位主程序: ${ARDOUR_EXE_PATH}"
 
-          echo ">>> 2. 打包 gdk-pixbuf 图像加载器..."
+          echo ">>> 2. 先打包 gdk-pixbuf 图像加载器（确保其依赖 DLL 也能被扫描到）..."
           PIXBUF_VER=$(ls /ucrt64/lib/gdk-pixbuf-2.0 | head -n 1)
           mkdir -p "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}"
           cp -r "/ucrt64/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders" "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/"
           cp -u "/ucrt64/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders.cache" "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/" || true
           sed -i 's|.*/loaders/|lib/gdk-pixbuf-2.0/'"${PIXBUF_VER}"'/loaders/|g' "${DIST}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders.cache" || true
 
-          echo ">>> 3. 生成便携版启动脚本..."
-          ARDOUR_EXE=$(basename "$(find "${BIN_DIR}" -maxdepth 1 -iname "ardour*.exe" | head -n 1)")
+          echo ">>> 3. 使用 MSYS2 原生 ldd 多轮递归收集全部 UCRT64 运行时 DLL..."
+          # 将全部运行时 DLL 拷入主程序所在目录（APP_DIR），保证直接双击或通过 bat 启动都能找到
+          export PATH="${APP_DIR}:${BIN_DIR}:/ucrt64/bin:${PATH}"
+          PASS=1
+          while true; do
+            COPIED=0
+            while IFS= read -r -d '' target; do
+              while IFS= read -r dll_path; do
+                if [ -f "$dll_path" ] && [ ! -f "${APP_DIR}/$(basename "$dll_path")" ]; then
+                  cp "$dll_path" "${APP_DIR}/"
+                  COPIED=$((COPIED + 1))
+                fi
+              done < <(ldd "$target" 2>/dev/null | awk '/\/ucrt64\/bin\// {print $3}' | sort -u)
+            done < <(find "${DIST}" -type f \( -iname "*.exe" -o -iname "*.dll" \) -print0)
+
+            echo "第 ${PASS} 轮扫描新拷入 DLL: ${COPIED} 个"
+            [ "$COPIED" -eq 0 ] && break
+            PASS=$((PASS + 1))
+          done
+
+          echo ">>> 4. 生成便携版启动脚本..."
+          REL_EXE="${ARDOUR_EXE_PATH#${DIST}/}"
+          REL_APP_DIR="${APP_DIR#${DIST}/}"
+          REL_EXE_WIN="${REL_EXE//\//\\}"
+          REL_APP_DIR_WIN="${REL_APP_DIR//\//\\}"
+
           cat <<EOF > "${DIST}/Launch_Ardour.bat"
           @echo off
           setlocal
           set "ROOT=%~dp0"
-          set "PATH=%ROOT%bin;%PATH%"
+          set "PATH=%ROOT%${REL_APP_DIR_WIN};%ROOT%bin;%PATH%"
           set "GDK_PIXBUF_MODULE_FILE=%ROOT%lib\gdk-pixbuf-2.0\\${PIXBUF_VER}\loaders.cache"
-          start "" "%ROOT%bin\\${ARDOUR_EXE}" %*
+          start "" "%ROOT%${REL_EXE_WIN}" %*
           EOF
 
-          echo ">>> 4. 检查核心产物..."
-          ls -lh "${BIN_DIR}/${ARDOUR_EXE}"
-          echo "已打包 DLL 数量: $(ls "${BIN_DIR}"/*.dll | wc -l)"
+          echo ">>> 5. 打包完整性自检..."
+          for req in libglib-2.0-0.dll libglibmm-2.4-1.dll libsigc-2.0-0.dll; do
+            test -f "${APP_DIR}/${req}" || { echo "缺失关键 DLL: ${req}"; exit 1; }
+          done
+          MISSING=$(ldd "${ARDOUR_EXE_PATH}" 2>/dev/null | grep -i "not found" || true)
+          if [ -n "$MISSING" ]; then
+            echo "主程序仍存在未解析的依赖："
+            echo "$MISSING"
+            exit 1
+          fi
+
+          ls -lh "${ARDOUR_EXE_PATH}"
+          echo "核心 DLL 校验通过！${APP_DIR} 中 DLL 总数: $(ls "${APP_DIR}"/*.dll | wc -l)"
           if [ "${{ inputs.build_i18n }}" = "true" ]; then
             echo "已安装语言包 (.mo) 数量: $(find "${DIST}/share" -iname "*.mo" | wc -l)"
           fi
