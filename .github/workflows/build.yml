@@ -371,9 +371,16 @@ jobs:
           }
 
           # 校验主程序内已成功写入 UTF-8 activeCodePage
-          $mainExe = Get-ChildItem "C:\ardour-dist\bin" -Filter "ardour-[0-9]*.exe" | Select-Object -First 1
+          $mainExe = Get-ChildItem "C:\ardour-dist\bin" -Filter "ardour-*.exe" |
+                     Where-Object { $_.Name -match '^ardour-\d' } |
+                     Select-Object -First 1
+          if (-not $mainExe) { throw "未在 C:\ardour-dist\bin 中找到主程序" }
+
           $verifyXml = "${{ runner.temp }}\verify.manifest"
           & $mt.FullName -nologo "-inputresource:$($mainExe.FullName);#1" "-out:$verifyXml"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $verifyXml)) {
+            throw "读取主程序 Manifest 失败: $($mainExe.FullName)"
+          }
           if (-not (Select-String -Path $verifyXml -Pattern "UTF-8" -Quiet)) {
             throw "UTF-8 Manifest 校验失败！"
           }
