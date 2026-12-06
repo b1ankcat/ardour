@@ -150,6 +150,9 @@ jobs:
           python3 waf install
 
       - name: Assemble Portable Layout & Bundle All Runtime DLLs
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
           set -euo pipefail
           DIST="/c/ardour-dist"
@@ -163,7 +166,7 @@ jobs:
           DIST_WIN="$(cygpath -m "${DIST}")"
           UCRT_BIN_WIN="$(cygpath -m /ucrt64/bin)"
 
-          python3 - "${DIST_WIN}" "${UCRT_BIN_WIN}" "${{ inputs.build_i18n }}" <<'PYEOF'
+          python3 -X utf8 - "${DIST_WIN}" "${UCRT_BIN_WIN}" "${{ inputs.build_i18n }}" <<'PYEOF'
           import os
           import re
           import shutil
@@ -171,6 +174,9 @@ jobs:
           import sys
           from collections import deque
           from pathlib import Path
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
           dist = Path(sys.argv[1])
           ucrt_bin = Path(sys.argv[2])
