@@ -79,6 +79,7 @@ jobs:
             libwebsockets:p
             libusb:p
             ${{ inputs.enable_asio && 'portaudio-asio:p' || 'portaudio:p' }}
+            jack2:p
             fluidsynth:p
             readline:p
           install: git unzip
