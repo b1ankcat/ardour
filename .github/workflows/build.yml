@@ -198,22 +198,32 @@ jobs:
           print(f"已定位 GUI 主程序: {gui_exe_src.relative_to(dist)}")
 
           # 2. 按 Windows 便携标准将主程序与核心内部 DLL 移入 bin/
-          #    这样 GLib 可从 bin/ 正确回溯根目录，从而在任意盘符自动找到 share/etc/lib
           shutil.move(str(gui_exe_src), str(bin_dir / gui_exe_name))
           for headless in app_lib_dir.glob("hardour-[0-9]*.exe"):
               shutil.move(str(headless), str(bin_dir / headless.name))
 
-          # 插件扫描器在 lib/ardour9 与 bin/ 各保留一份，确保任意查找路径均可用
+          # 插件扫描器在 lib/ardour9 与 bin/ 各保留一份
           for scanner in app_lib_dir.glob("ardour-vst*-scanner.exe"):
               shutil.copy2(scanner, bin_dir / scanner.name)
 
           # 仅移动顶层共享库到 bin/；backends/surfaces/LV2/panners/vamp/engines 子目录保持原位
           for dll in list(app_lib_dir.glob("*.dll")):
               if dll.name.lower().startswith("suil_"):
-                  # suil_win_in_gtk2.dll 为动态加载模块，保留在 lib/ardour9 并抄送一份到 bin
                   shutil.copy2(dll, bin_dir / dll.name)
               else:
                   shutil.move(str(dll), str(bin_dir / dll.name))
+
+          # 清理运行时不需要的 .dll.a 导入库，避免干扰插件/后端目录扫描
+          for imp_lib in dist.rglob("*.dll.a"):
+              imp_lib.unlink()
+
+          # 修复 GTK2 clearlooks 主题引擎模块查找路径
+          clearlooks_src = app_lib_dir / "engines" / "clearlooks.dll"
+          if clearlooks_src.is_file():
+              gtk_eng_dir = app_lib_dir / "2.10.0" / "engines"
+              gtk_eng_dir.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(clearlooks_src, gtk_eng_dir / "libclearlooks.dll")
+              shutil.copy2(clearlooks_src, gtk_eng_dir / "clearlooks.dll")
 
           # 移除无用的 POSIX shell 启动脚本（如 bin/ardour9）
           posix_wrapper = bin_dir / app_name
@@ -271,12 +281,18 @@ jobs:
                   else:
                       missing.append((str(target.relative_to(dist)), dep))
 
-          # 4. 生成 Windows 原生 CRLF 启动脚本
+          # 4. 生成完整的 Windows 原生 CRLF 启动脚本
           bat_content = (
               "@echo off\r\n"
               "setlocal\r\n"
               'set "ROOT=%~dp0"\r\n'
               f'set "PATH=%ROOT%bin;%ROOT%lib\\{app_name};%PATH%"\r\n'
+              f'set "ARDOUR_DATA_PATH=%ROOT%share\\{app_name}"\r\n'
+              f'set "ARDOUR_CONFIG_PATH=%ROOT%etc\\{app_name}"\r\n'
+              f'set "ARDOUR_DLL_PATH=%ROOT%lib\\{app_name}"\r\n'
+              f'set "GTK_PATH=%ROOT%lib\\{app_name}"\r\n'
+              f'set "VAMP_PATH=%ROOT%lib\\{app_name}\\vamp;%VAMP_PATH%"\r\n'
+              f'set "LV2_PATH=%ROOT%lib\\{app_name}\\LV2;%LV2_PATH%"\r\n'
               'set "FONTCONFIG_PATH=%ROOT%etc\\fonts"\r\n'
               'set "FONTCONFIG_FILE=%ROOT%etc\\fonts\\fonts.conf"\r\n'
               f'start "" "%ROOT%bin\\{gui_exe_name}" %*\r\n'
@@ -313,6 +329,56 @@ jobs:
               print(f"已安装语言包 (.mo) 数量: {mo_count}")
           PYEOF
 
+      - name: Embed UTF-8 ActiveCodePage Manifest (Chinese Windows Fix)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe" |
+                Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $mt) { throw "未找到 Windows SDK mt.exe" }
+          Write-Host "Using mt.exe: $($mt.FullName)"
+
+          $manifestPath = "${{ runner.temp }}\ardour-utf8.manifest"
+          @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+            <assemblyIdentity type="win32" name="Ardour.Portable" version="1.0.0.0" processorArchitecture="amd64"/>
+            <application>
+              <windowsSettings>
+                <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+              </windowsSettings>
+            </application>
+            <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+              <application>
+                <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+              </application>
+            </compatibility>
+            <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+              <security>
+                <requestedPrivileges>
+                  <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+                </requestedPrivileges>
+              </security>
+            </trustInfo>
+          </assembly>
+          '@ | Set-Content -Path $manifestPath -Encoding utf8NoBOM
+
+          $exes = Get-ChildItem "C:\ardour-dist" -Recurse -Filter "*.exe"
+          foreach ($exe in $exes) {
+            & $mt.FullName -nologo -manifest $manifestPath "-outputresource:$($exe.FullName);#1"
+            if ($LASTEXITCODE -ne 0) { throw "嵌入 UTF-8 Manifest 失败: $($exe.FullName)" }
+            Write-Host "Embedded UTF-8 manifest -> $($exe.FullName)"
+          }
+
+          # 校验主程序内已成功写入 UTF-8 activeCodePage
+          $mainExe = Get-ChildItem "C:\ardour-dist\bin" -Filter "ardour-[0-9]*.exe" | Select-Object -First 1
+          $verifyXml = "${{ runner.temp }}\verify.manifest"
+          & $mt.FullName -nologo "-inputresource:$($mainExe.FullName);#1" "-out:$verifyXml"
+          if (-not (Select-String -Path $verifyXml -Pattern "UTF-8" -Quiet)) {
+            throw "UTF-8 Manifest 校验失败！"
+          }
+          Write-Host "UTF-8 Manifest 校验通过: $($mainExe.Name)"
+
       - name: Compress Portable Archive
         shell: pwsh
         run: |
@@ -343,6 +409,7 @@ jobs:
           body: |
             自动从上游 [Ardour/ardour](https://github.com/Ardour/ardour/tree/${{ inputs.tag }}) 编译的 Windows 64 位绿色便携版。
             - **音频后端**：WASAPI / DirectSound (PortAudio)${{ inputs.enable_asio && ' + 原生 ASIO' || '' }} + Dummy
+            - **中文系统适配**：已内嵌进程级 UTF-8 Manifest（无需修改 Windows 区域设置，原生支持中文声卡名与中文路径）
             - **多语言包**：${{ inputs.build_i18n && '已包含（可在 Preferences -> Appearance -> Translation 启用中文）' || '未包含（仅英文）' }}
             - **插件支持**：VST2 / VST3 / LV2
             - **使用方法**：解压到任意盘符，直接双击根目录的 `Launch_Ardour.bat` 启动（不写注册表、不强制占 C 盘）。
